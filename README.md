@@ -111,8 +111,6 @@ ThunderShock/
 │   ├── index.html               # Preloader instantáneo + políticas CSP
 │   └── vite.config.ts           # Cabeceras HTTP de seguridad y build optimizado
 ├── .gitignore
-├── Diccionario de Datos de Base de Datos.xlsx
-├── ThunderShock Modelo E-R.png
 └── README.md
 ```
 

@@ -1,91 +1,103 @@
 // ╔══════════════════════════════════════════════════════════════╗
-// ║  ThunderShock — Controlador del Cuadro de Cargas            ║
-// ║  CRUD de equipos + totales eléctricos                       ║
+// ║  ThunderShock — Controlador del Cuadro de Cargas (Prisma)    ║
+// ║  CRUD de equipos con verificación de pertenencia (anti-IDOR),║
+// ║  catálogos cacheados y upsert atómico de tarifa/tasa BCV     ║
 // ╚══════════════════════════════════════════════════════════════╝
 
-import { Request, Response } from 'express';
-import pool from '../config/db';
+import type { Response, NextFunction } from 'express';
+import prisma from '../config/prisma';
+import type { AuthRequest } from '../middlewares/auth.middleware';
 import { calcularBalanceFases } from '../utils/calculosElectricos';
+import { catalogCache } from '../utils/cache';
+import { parseDateOnly } from '../utils/fechas';
+import { invalidarCacheTarifa } from '../services/tarifa.service';
+import { registrarAuditoria } from '../services/audit.service';
 
 // ─── GET /api/cuadro-cargas ─────────────────────────────────────
-export const getCuadroCargas = async (_req: Request, res: Response): Promise<void> => {
+export const getCuadroCargas = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const [rows] = await pool.query(`
-      SELECT 
-        e.id_equipo, e.nombre_equipo, e.potencia_w, e.voltaje, 
-        e.corriente_a, e.activo, e.id_habitacion, e.referencia,
-        c.nombre_categoria,
-        f.nombre_fase,
-        h.nombre AS nombre_habitacion
-      FROM equipos e
-      JOIN categorias c ON e.id_categoria = c.id_categoria
-      JOIN fases f ON e.id_fase = f.id_fase
-      JOIN habitaciones h ON e.id_habitacion = h.id_habitacion
-      WHERE h.id_vivienda = 1
-      ORDER BY h.id_habitacion, c.nombre_categoria, e.nombre_equipo
-    `);
+    const viviendaId = req.viviendaId ?? 1;
 
-    const equipos = rows as any[];
+    const habitacionesDb = await prisma.habitacion.findMany({
+      where: { id_vivienda: viviendaId },
+      orderBy: { id_habitacion: 'asc' },
+      include: {
+        equipos: {
+          include: {
+            categoria: { select: { nombre_categoria: true } },
+            fase: { select: { nombre_fase: true } },
+          },
+          orderBy: [
+            { categoria: { nombre_categoria: 'asc' } },
+            { nombre_equipo: 'asc' },
+          ],
+        },
+      },
+    });
 
-    const habMap = new Map<number, any>();
-    let totalFaseA = 0, totalFaseB = 0;
-    let totalWattsGeneral = 0, totalAmperiosGeneral = 0;
+    let totalFaseA = 0;
+    let totalFaseB = 0;
+    let totalWattsGeneral = 0;
+    let totalAmperiosGeneral = 0;
 
-    equipos.forEach((e: any) => {
-      if (!habMap.has(e.id_habitacion)) {
-        habMap.set(e.id_habitacion, {
-          habitacion_id: String(e.id_habitacion),
-          habitacion_nombre: e.nombre_habitacion,
-          equipos: [],
-          total_watts: 0,
-          total_amperios: 0,
-          fase_a_watts: 0,
-          fase_b_watts: 0,
+    const habitaciones = habitacionesDb
+      .filter((h) => h.equipos.length > 0)
+      .map((h) => {
+        let totalWatts = 0;
+        let totalAmperios = 0;
+        let faseAWatts = 0;
+        let faseBWatts = 0;
+
+        const equipos = h.equipos.map((e) => {
+          const amp = Number(e.corriente_a);
+          totalWatts += e.potencia_w;
+          totalAmperios += amp;
+          totalWattsGeneral += e.potencia_w;
+          totalAmperiosGeneral += amp;
+
+          if (e.fase.nombre_fase === 'Fase a') {
+            faseAWatts += e.potencia_w;
+            totalFaseA += e.potencia_w;
+          } else if (e.fase.nombre_fase === 'Fase b') {
+            faseBWatts += e.potencia_w;
+            totalFaseB += e.potencia_w;
+          } else {
+            faseAWatts += e.potencia_w / 2;
+            faseBWatts += e.potencia_w / 2;
+            totalFaseA += e.potencia_w / 2;
+            totalFaseB += e.potencia_w / 2;
+          }
+
+          return {
+            id: String(e.id_equipo),
+            categoria: e.categoria.nombre_categoria.trim(),
+            equipo: e.nombre_equipo,
+            fase: e.fase.nombre_fase.replace('Fase ', '').toUpperCase(),
+            voltaje: e.voltaje,
+            watts: e.potencia_w,
+            amperios: amp,
+            referencia: e.referencia || '',
+            activo: e.activo,
+          };
         });
-      }
 
-      const hab = habMap.get(e.id_habitacion)!;
-      hab.equipos.push({
-        id: String(e.id_equipo),
-        categoria: e.nombre_categoria.trim(),
-        equipo: e.nombre_equipo,
-        fase: e.nombre_fase.replace('Fase ', '').toUpperCase(),
-        voltaje: e.voltaje,
-        watts: e.potencia_w,
-        amperios: parseFloat(e.corriente_a),
-        referencia: e.referencia || '',
-        activo: e.activo === 1,
+        const balance = calcularBalanceFases(faseAWatts / 1000, faseBWatts / 1000);
+
+        return {
+          habitacion_id: String(h.id_habitacion),
+          habitacion_nombre: h.nombre,
+          equipos,
+          total_watts: totalWatts,
+          total_amperios: Number(totalAmperios.toFixed(2)),
+          fase_a_watts: Math.round(faseAWatts),
+          fase_b_watts: Math.round(faseBWatts),
+          desbalance_porcentaje: balance.desbalance,
+        };
       });
-
-      hab.total_watts += e.potencia_w;
-      hab.total_amperios += parseFloat(e.corriente_a);
-      totalWattsGeneral += e.potencia_w;
-      totalAmperiosGeneral += parseFloat(e.corriente_a);
-
-      if (e.nombre_fase === 'Fase a') {
-        hab.fase_a_watts += e.potencia_w;
-        totalFaseA += e.potencia_w;
-      } else if (e.nombre_fase === 'Fase b') {
-        hab.fase_b_watts += e.potencia_w;
-        totalFaseB += e.potencia_w;
-      } else {
-        hab.fase_a_watts += e.potencia_w / 2;
-        hab.fase_b_watts += e.potencia_w / 2;
-        totalFaseA += e.potencia_w / 2;
-        totalFaseB += e.potencia_w / 2;
-      }
-    });
-
-    const habitaciones = Array.from(habMap.values()).map((h) => {
-      const balance = calcularBalanceFases(h.fase_a_watts / 1000, h.fase_b_watts / 1000);
-      return {
-        ...h,
-        total_amperios: parseFloat(h.total_amperios.toFixed(2)),
-        fase_a_watts: Math.round(h.fase_a_watts),
-        fase_b_watts: Math.round(h.fase_b_watts),
-        desbalance_porcentaje: balance.desbalance,
-      };
-    });
 
     const balanceGeneral = calcularBalanceFases(totalFaseA / 1000, totalFaseB / 1000);
 
@@ -93,225 +105,367 @@ export const getCuadroCargas = async (_req: Request, res: Response): Promise<voi
       habitaciones,
       totales: {
         potencia_total_w: totalWattsGeneral,
-        potencia_total_kw: parseFloat((totalWattsGeneral / 1000).toFixed(3)),
-        amperios_totales: parseFloat(totalAmperiosGeneral.toFixed(2)),
+        potencia_total_kw: Number((totalWattsGeneral / 1000).toFixed(3)),
+        amperios_totales: Number(totalAmperiosGeneral.toFixed(2)),
         fase_a_w: Math.round(totalFaseA),
-        fase_a_a: parseFloat((totalFaseA / 120).toFixed(2)),
+        fase_a_a: Number((totalFaseA / 120).toFixed(2)),
         fase_b_w: Math.round(totalFaseB),
-        fase_b_a: parseFloat((totalFaseB / 120).toFixed(2)),
+        fase_b_a: Number((totalFaseB / 120).toFixed(2)),
         desbalance_porcentaje: balanceGeneral.desbalance,
       },
     });
   } catch (error) {
-    console.error('Error en cuadro-cargas:', error);
-    res.status(500).json({ mensaje: 'Error al obtener cuadro de cargas' });
+    next(error);
   }
 };
 
 // ─── GET /api/cuadro-cargas/:habitacionId ───────────────────────
-export const getCuadroCargasHabitacion = async (req: Request, res: Response): Promise<void> => {
+export const getCuadroCargasHabitacion = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const { habitacionId } = req.params;
+    const viviendaId = req.viviendaId ?? 1;
+    const habitacionId = Number(req.params.habitacionId);
 
-    const [rows] = await pool.query(`
-      SELECT 
-        e.id_equipo, e.nombre_equipo, e.potencia_w, e.voltaje, 
-        e.corriente_a, e.activo, e.referencia,
-        c.nombre_categoria,
-        f.nombre_fase,
-        h.nombre AS nombre_habitacion, h.id_habitacion
-      FROM equipos e
-      JOIN categorias c ON e.id_categoria = c.id_categoria
-      JOIN fases f ON e.id_fase = f.id_fase
-      JOIN habitaciones h ON e.id_habitacion = h.id_habitacion
-      WHERE h.id_habitacion = ?
-      ORDER BY c.nombre_categoria, e.nombre_equipo`,
-      [habitacionId]
-    );
+    const habitacion = await prisma.habitacion.findFirst({
+      where: {
+        id_habitacion: habitacionId,
+        id_vivienda: viviendaId,
+      },
+      include: {
+        equipos: {
+          include: {
+            categoria: { select: { nombre_categoria: true } },
+            fase: { select: { nombre_fase: true } },
+          },
+          orderBy: [
+            { categoria: { nombre_categoria: 'asc' } },
+            { nombre_equipo: 'asc' },
+          ],
+        },
+      },
+    });
 
-    const equipos = rows as any[];
-
-    if (equipos.length === 0) {
+    if (!habitacion || habitacion.equipos.length === 0) {
       res.status(404).json({ mensaje: 'Habitación no encontrada o sin equipos' });
       return;
     }
 
-    let totalWatts = 0, totalAmperios = 0;
-    let faseAW = 0, faseBW = 0;
+    let totalWatts = 0;
+    let totalAmperios = 0;
+    let faseAW = 0;
+    let faseBW = 0;
 
-    const equiposFormateados = equipos.map((e: any) => {
+    const equiposFormateados = habitacion.equipos.map((e) => {
+      const amp = Number(e.corriente_a);
       totalWatts += e.potencia_w;
-      totalAmperios += parseFloat(e.corriente_a);
-      if (e.nombre_fase === 'Fase a') faseAW += e.potencia_w;
-      else if (e.nombre_fase === 'Fase b') faseBW += e.potencia_w;
-      else { faseAW += e.potencia_w / 2; faseBW += e.potencia_w / 2; }
+      totalAmperios += amp;
+      if (e.fase.nombre_fase === 'Fase a') faseAW += e.potencia_w;
+      else if (e.fase.nombre_fase === 'Fase b') faseBW += e.potencia_w;
+      else {
+        faseAW += e.potencia_w / 2;
+        faseBW += e.potencia_w / 2;
+      }
+
       return {
         id: String(e.id_equipo),
-        categoria: e.nombre_categoria.trim(),
+        categoria: e.categoria.nombre_categoria.trim(),
         equipo: e.nombre_equipo,
-        fase: e.nombre_fase.replace('Fase ', '').toUpperCase(),
+        fase: e.fase.nombre_fase.replace('Fase ', '').toUpperCase(),
         voltaje: e.voltaje,
         watts: e.potencia_w,
-        amperios: parseFloat(e.corriente_a),
+        amperios: amp,
         referencia: e.referencia || '',
-        activo: e.activo === 1,
+        activo: e.activo,
       };
     });
 
     const balance = calcularBalanceFases(faseAW / 1000, faseBW / 1000);
 
     res.json({
-      habitacion_id: String(equipos[0].id_habitacion),
-      habitacion_nombre: equipos[0].nombre_habitacion,
+      habitacion_id: String(habitacion.id_habitacion),
+      habitacion_nombre: habitacion.nombre,
       equipos: equiposFormateados,
       total_watts: totalWatts,
-      total_amperios: parseFloat(totalAmperios.toFixed(2)),
+      total_amperios: Number(totalAmperios.toFixed(2)),
       fase_a_watts: Math.round(faseAW),
       fase_b_watts: Math.round(faseBW),
       desbalance_porcentaje: balance.desbalance,
     });
   } catch (error) {
-    console.error('Error en cuadro-cargas habitación:', error);
-    res.status(500).json({ mensaje: 'Error al obtener cuadro de cargas' });
+    next(error);
   }
 };
 
 // ─── POST /api/cuadro-cargas/equipos ────────────────────────────
-export const crearEquipo = async (req: Request, res: Response): Promise<void> => {
+export const crearEquipo = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const { nombre_equipo, potencia_w, voltaje, corriente_a, referencia, id_categoria, id_habitacion, id_fase } = req.body;
+    const viviendaId = req.viviendaId ?? 1;
+    const {
+      nombre_equipo,
+      potencia_w,
+      voltaje,
+      corriente_a,
+      referencia,
+      id_categoria,
+      id_habitacion,
+      id_fase,
+    } = req.body;
 
-    if (!nombre_equipo || !potencia_w || !voltaje || !corriente_a || !id_categoria || !id_habitacion || !id_fase) {
-      res.status(400).json({ mensaje: 'Faltan campos obligatorios' });
+    // Anti-IDOR: verificar que la habitación pertenezca a la vivienda del usuario
+    const hab = await prisma.habitacion.findFirst({
+      where: { id_habitacion, id_vivienda: viviendaId },
+      select: { id_habitacion: true },
+    });
+
+    if (!hab) {
+      res.status(403).json({
+        mensaje: 'La habitación indicada no pertenece a su vivienda',
+      });
       return;
     }
 
-    const [result] = await pool.query(
-      `INSERT INTO equipos (nombre_equipo, potencia_w, voltaje, corriente_a, referencia, id_categoria, id_habitacion, id_fase, activo)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-      [nombre_equipo, potencia_w, voltaje, corriente_a, referencia || null, id_categoria, id_habitacion, id_fase]
-    );
+    const nuevo = await prisma.equipo.create({
+      data: {
+        nombre_equipo,
+        potencia_w,
+        voltaje,
+        corriente_a,
+        referencia: referencia || null,
+        id_categoria,
+        id_habitacion,
+        id_fase,
+        activo: true,
+        hora_encendido: new Date(),
+      },
+    });
+
+    registrarAuditoria({
+      accion: 'EQUIPO_CREADO',
+      recurso: 'equipos',
+      recursoId: nuevo.id_equipo,
+      detalles: { nombre_equipo, potencia_w, id_habitacion },
+    });
 
     res.status(201).json({
       mensaje: 'Equipo creado exitosamente',
-      id: (result as any).insertId,
+      id: nuevo.id_equipo,
     });
   } catch (error) {
-    console.error('Error al crear equipo:', error);
-    res.status(500).json({ mensaje: 'Error al crear equipo' });
+    next(error);
   }
 };
 
 // ─── PUT /api/cuadro-cargas/equipos/:id ─────────────────────────
-export const actualizarEquipo = async (req: Request, res: Response): Promise<void> => {
+export const actualizarEquipo = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const { id } = req.params;
-    const { nombre_equipo, potencia_w, voltaje, corriente_a, referencia, id_categoria, id_fase } = req.body;
+    const viviendaId = req.viviendaId ?? 1;
+    const id = Number(req.params.id);
+    const {
+      nombre_equipo,
+      potencia_w,
+      voltaje,
+      corriente_a,
+      referencia,
+      id_categoria,
+      id_fase,
+    } = req.body;
 
-    // CORRECCIÓN: referencia se actualiza directamente (puede ser null para borrarla)
-    const [result] = await pool.query(
-      `UPDATE equipos SET 
-        nombre_equipo = COALESCE(?, nombre_equipo),
-        potencia_w = COALESCE(?, potencia_w),
-        voltaje = COALESCE(?, voltaje),
-        corriente_a = COALESCE(?, corriente_a),
-        referencia = ?,
-        id_categoria = COALESCE(?, id_categoria),
-        id_fase = COALESCE(?, id_fase)
-      WHERE id_equipo = ?`,
-      [nombre_equipo, potencia_w, voltaje, corriente_a, referencia || null, id_categoria, id_fase, id]
-    );
+    const actual = await prisma.equipo.findFirst({
+      where: { id_equipo: id, habitacion: { id_vivienda: viviendaId } },
+      select: { id_equipo: true },
+    });
 
-    if ((result as any).affectedRows === 0) {
-      res.status(404).json({ mensaje: 'Equipo no encontrado' });
+    if (!actual) {
+      res.status(404).json({ mensaje: 'Equipo no encontrado en su vivienda' });
       return;
     }
 
+    await prisma.equipo.update({
+      where: { id_equipo: id },
+      data: {
+        ...(nombre_equipo !== undefined ? { nombre_equipo } : {}),
+        ...(potencia_w !== undefined ? { potencia_w } : {}),
+        ...(voltaje !== undefined ? { voltaje } : {}),
+        ...(corriente_a !== undefined ? { corriente_a } : {}),
+        ...(referencia !== undefined ? { referencia: referencia || null } : {}),
+        ...(id_categoria !== undefined ? { id_categoria } : {}),
+        ...(id_fase !== undefined ? { id_fase } : {}),
+      },
+    });
+
+    registrarAuditoria({
+      accion: 'EQUIPO_ACTUALIZADO',
+      recurso: 'equipos',
+      recursoId: id,
+      detalles: { nombre_equipo, potencia_w },
+    });
+
     res.json({ mensaje: 'Equipo actualizado exitosamente' });
   } catch (error) {
-    console.error('Error al actualizar equipo:', error);
-    res.status(500).json({ mensaje: 'Error al actualizar equipo' });
+    next(error);
   }
 };
 
 // ─── DELETE /api/cuadro-cargas/equipos/:id ──────────────────────
-export const eliminarEquipo = async (req: Request, res: Response): Promise<void> => {
+export const eliminarEquipo = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM registros_consumo WHERE id_equipo = ?', [id]);
-    await pool.query('DELETE FROM equipos WHERE id_equipo = ?', [id]);
+    const viviendaId = req.viviendaId ?? 1;
+    const id = Number(req.params.id);
+
+    const actual = await prisma.equipo.findFirst({
+      where: { id_equipo: id, habitacion: { id_vivienda: viviendaId } },
+      select: { id_equipo: true, nombre_equipo: true },
+    });
+
+    if (!actual) {
+      res.status(404).json({ mensaje: 'Equipo no encontrado en su vivienda' });
+      return;
+    }
+
+    // onDelete: Cascade en Prisma elimina automáticamente sus registros_consumo en una sola operación
+    await prisma.equipo.delete({
+      where: { id_equipo: id },
+    });
+
+    registrarAuditoria({
+      accion: 'EQUIPO_ELIMINADO',
+      recurso: 'equipos',
+      recursoId: id,
+      detalles: { nombre_equipo: actual.nombre_equipo },
+    });
+
     res.json({ mensaje: 'Equipo eliminado exitosamente' });
   } catch (error) {
-    console.error('Error al eliminar equipo:', error);
-    res.status(500).json({ mensaje: 'Error al eliminar equipo' });
+    next(error);
   }
 };
 
 // ─── PUT /api/cuadro-cargas/tarifa ──────────────────────────────
-export const actualizarTarifa = async (req: Request, res: Response): Promise<void> => {
+export const actualizarTarifa = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    // CORRECCIÓN: ahora también recibe tasa_dolar para calcular costo_usd
+    const viviendaId = req.viviendaId ?? 1;
     const { tarifa_bs_kwh, tasa_dolar } = req.body;
 
-    if (tarifa_bs_kwh === undefined || tarifa_bs_kwh <= 0) {
-      res.status(400).json({ mensaje: 'Tarifa inválida' });
-      return;
-    }
+    const hoyStr = new Date().toISOString().slice(0, 10);
+    const hoyDate = parseDateOnly(hoyStr);
+    const tasaDolar = tasa_dolar && tasa_dolar > 0 ? Number(tasa_dolar) : null;
 
-    const hoy = new Date().toISOString().slice(0, 10);
-    const tasaDolar = tasa_dolar && tasa_dolar > 0 ? parseFloat(tasa_dolar) : null;
+    const existente = await prisma.consumoDiario.findUnique({
+      where: {
+        id_vivienda_fecha: {
+          id_vivienda: viviendaId,
+          fecha: hoyDate,
+        },
+      },
+      select: { total_kwh: true, tasa_dolar: true, costo_usd: true },
+    });
 
-    const [existing] = await pool.query(
-      'SELECT id_consumo_diario FROM consumo_diario WHERE fecha = ? AND id_vivienda = 1',
-      [hoy]
-    );
+    const totalKwh = Number(existente?.total_kwh ?? 0);
+    const tasaEfectiva = tasaDolar ?? (existente?.tasa_dolar ? Number(existente.tasa_dolar) : null);
+    const costoBs = Number((totalKwh * tarifa_bs_kwh).toFixed(2));
+    const costoUsd =
+      tasaEfectiva && tasaEfectiva > 0
+        ? Number((costoBs / tasaEfectiva).toFixed(2))
+        : Number(existente?.costo_usd ?? 0);
 
-    if ((existing as any[]).length > 0) {
-      await pool.query(
-        `UPDATE consumo_diario SET 
-          tarifa_bs = ?,
-          tasa_dolar = COALESCE(?, tasa_dolar),
-          costo_bs = total_kwh * ?,
-          costo_usd = CASE WHEN ? > 0 THEN total_kwh * ? / ? ELSE costo_usd END
-        WHERE fecha = ? AND id_vivienda = 1`,
-        [tarifa_bs_kwh, tasaDolar, tarifa_bs_kwh, tasaDolar || 0, tarifa_bs_kwh, tasaDolar || 1, hoy]
-      );
-    } else {
-      await pool.query(
-        `INSERT INTO consumo_diario 
-          (id_vivienda, fecha, total_kwh, tarifa_bs, tasa_dolar, costo_bs, costo_usd, fase_a_kwh, fase_b_kwh, categoria_mayor_consumo, equipo_mayor_consumo) 
-        VALUES (1, ?, 0, ?, ?, 0, 0, 0, 0, '', '')`,
-        [hoy, tarifa_bs_kwh, tasaDolar]
-      );
-    }
+    await prisma.consumoDiario.upsert({
+      where: {
+        id_vivienda_fecha: {
+          id_vivienda: viviendaId,
+          fecha: hoyDate,
+        },
+      },
+      update: {
+        tarifa_bs: tarifa_bs_kwh,
+        ...(tasaDolar !== null ? { tasa_dolar: tasaDolar } : {}),
+        costo_bs: costoBs,
+        costo_usd: costoUsd,
+      },
+      create: {
+        id_vivienda: viviendaId,
+        fecha: hoyDate,
+        total_kwh: 0,
+        tarifa_bs: tarifa_bs_kwh,
+        tasa_dolar: tasaDolar,
+        costo_bs: 0,
+        costo_usd: 0,
+        fase_a_kwh: 0,
+        fase_b_kwh: 0,
+        categoria_mayor_consumo: '',
+        equipo_mayor_consumo: '',
+      },
+    });
 
-    res.json({ 
-      mensaje: `Tarifa actualizada a ${tarifa_bs_kwh} Bs/kWh${tasaDolar ? ` · Tasa BCV: ${tasaDolar} Bs/$` : ''}` 
+    invalidarCacheTarifa(viviendaId);
+
+    registrarAuditoria({
+      accion: 'TARIFA_ACTUALIZADA',
+      recurso: 'consumo_diario',
+      recursoId: `${viviendaId}:${hoyStr}`,
+      detalles: { tarifa_bs_kwh, tasa_dolar: tasaDolar },
+    });
+
+    res.json({
+      mensaje: `Tarifa actualizada a ${tarifa_bs_kwh} Bs/kWh${
+        tasaDolar ? ` · Tasa BCV: ${tasaDolar} Bs/$` : ''
+      }`,
     });
   } catch (error) {
-    console.error('Error al actualizar tarifa:', error);
-    res.status(500).json({ mensaje: 'Error al actualizar tarifa' });
+    next(error);
   }
 };
 
 // ─── GET /api/cuadro-cargas/categorias ──────────────────────────
-export const getCategorias = async (_req: Request, res: Response): Promise<void> => {
+export const getCategorias = async (
+  _req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const [rows] = await pool.query('SELECT * FROM categorias ORDER BY nombre_categoria');
-    res.json(rows);
+    const categorias = await catalogCache.getOrSet('catalog:categorias', () =>
+      prisma.categoria.findMany({
+        orderBy: { nombre_categoria: 'asc' },
+      })
+    );
+    res.json(categorias);
   } catch (error) {
-    console.error('Error al obtener categorías:', error);
-    res.status(500).json({ mensaje: 'Error al obtener categorías' });
+    next(error);
   }
 };
 
 // ─── GET /api/cuadro-cargas/fases ───────────────────────────────
-export const getFases = async (_req: Request, res: Response): Promise<void> => {
+export const getFases = async (
+  _req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const [rows] = await pool.query('SELECT * FROM fases ORDER BY id_fase');
-    res.json(rows);
+    const fases = await catalogCache.getOrSet('catalog:fases', () =>
+      prisma.fase.findMany({
+        orderBy: { id_fase: 'asc' },
+      })
+    );
+    res.json(fases);
   } catch (error) {
-    console.error('Error al obtener fases:', error);
-    res.status(500).json({ mensaje: 'Error al obtener fases' });
+    next(error);
   }
 };

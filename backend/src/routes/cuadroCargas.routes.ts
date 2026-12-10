@@ -1,4 +1,4 @@
-// ThunderShock — Rutas del Cuadro de Cargas
+// ThunderShock — Rutas del Cuadro de Cargas (con Validación Zod)
 import { Router } from 'express';
 import {
   getCuadroCargas,
@@ -11,6 +11,14 @@ import {
   getFases,
 } from '../controllers/cuadroCargas.controller';
 import { authenticate } from '../middlewares/auth.middleware';
+import { validate } from '../middlewares/validate.middleware';
+import {
+  crearEquipoSchema,
+  actualizarEquipoSchema,
+  actualizarTarifaSchema,
+  habitacionParamSchema,
+  idParamSchema,
+} from '../validators/schemas';
 
 const router = Router();
 
@@ -20,14 +28,23 @@ router.use(authenticate);
 router.get('/', getCuadroCargas);
 router.get('/categorias', getCategorias);
 router.get('/fases', getFases);
-router.get('/:habitacionId', getCuadroCargasHabitacion);
+router.get(
+  '/:habitacionId',
+  validate(habitacionParamSchema, 'params'),
+  getCuadroCargasHabitacion
+);
 
 // CRUD Equipos
-router.post('/equipos', crearEquipo);
-router.put('/equipos/:id', actualizarEquipo);
-router.delete('/equipos/:id', eliminarEquipo);
+router.post('/equipos', validate(crearEquipoSchema), crearEquipo);
+router.put(
+  '/equipos/:id',
+  validate(idParamSchema, 'params'),
+  validate(actualizarEquipoSchema),
+  actualizarEquipo
+);
+router.delete('/equipos/:id', validate(idParamSchema, 'params'), eliminarEquipo);
 
 // Tarifa
-router.put('/tarifa', actualizarTarifa);
+router.put('/tarifa', validate(actualizarTarifaSchema), actualizarTarifa);
 
 export default router;

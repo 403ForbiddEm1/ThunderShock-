@@ -2,35 +2,31 @@
 // ║  ThunderShock — Interfaces TypeScript                       ║
 // ╚══════════════════════════════════════════════════════════════╝
 
-// ─── USUARIO ────────────────────────────────────────────────────
 export interface Usuario {
   id_usuario: number;
   nombre: string;
   correo: string;
-  contraseña: string;
+  contraseña?: string;
   rol: 'admin' | 'usuario';
-  fecha_creacion: string;
-  activo: number;
+  fecha_creacion: string | Date;
+  activo: boolean;
 }
 
-// ─── VIVIENDA ───────────────────────────────────────────────────
 export interface Vivienda {
   id_vivienda: number;
   nombre_vivienda: string;
-  direccion: string;
+  direccion: string | null;
   ciudad: string;
   id_usuario: number;
-  fecha_creacion: string;
+  fecha_creacion: string | Date;
 }
 
-// ─── HABITACIÓN ─────────────────────────────────────────────────
 export interface Habitacion {
   id_habitacion: number;
   nombre: string;
   id_vivienda: number;
 }
 
-// ─── EQUIPO ─────────────────────────────────────────────────────
 export interface Equipo {
   id_equipo: number;
   nombre_equipo: string;
@@ -41,52 +37,48 @@ export interface Equipo {
   id_categoria: number;
   id_habitacion: number;
   id_fase: number;
-  activo: number;
+  activo: boolean;
+  hora_encendido?: Date | null;
 }
 
-// ─── CATEGORÍA ──────────────────────────────────────────────────
 export interface Categoria {
   id_categoria: number;
   nombre_categoria: string;
 }
 
-// ─── FASE ───────────────────────────────────────────────────────
 export interface Fase {
   id_fase: number;
   nombre_fase: string;
-  descripcion: string;
+  descripcion: string | null;
 }
 
-// ─── REGISTRO DE CONSUMO ────────────────────────────────────────
 export interface RegistroConsumo {
   id_registro: number;
   id_equipo: number;
-  fecha: string;
-  hora_inicio: string;
-  hora_fin: string;
+  fecha: string | Date;
+  hora_inicio: string | Date;
+  hora_fin: string | Date;
   minutos_activo: string;
   consumo_kwh: number;
-  creado_en: string;
+  creado_en: string | Date;
 }
 
-// ─── CONSUMO DIARIO ─────────────────────────────────────────────
 export interface ConsumoDiario {
   id_consumo_diario: number;
   id_vivienda: number;
-  fecha: string;
+  fecha: string | Date;
   total_kwh: number;
   tarifa_bs: number;
-  tasa_dolar: number;
+  tasa_dolar: number | null;
   costo_bs: number;
-  costo_usd: number;
+  costo_usd: number | null;
   fase_a_kwh: number;
   fase_b_kwh: number;
   categoria_mayor_consumo: string;
   equipo_mayor_consumo: string;
-  creado_en: string;
+  creado_en: string | Date;
 }
 
-// ─── REGISTRO CON JOINS (para consultas con datos relacionados) ──
 export interface RegistroConsumoCompleto extends RegistroConsumo {
   nombre_equipo: string;
   potencia_w: number;
@@ -100,14 +92,12 @@ export interface RegistroConsumoCompleto extends RegistroConsumo {
   id_categoria: number;
 }
 
-// ─── EQUIPO CON JOINS ───────────────────────────────────────────
 export interface EquipoCompleto extends Equipo {
   nombre_habitacion: string;
   nombre_categoria: string;
   nombre_fase: string;
 }
 
-// ─── RESPUESTAS DE LA API ───────────────────────────────────────
 export interface ConsumoHorario {
   hora: number;
   kw: number;
@@ -133,10 +123,10 @@ export interface Recomendacion {
   mensaje: string;
 }
 
-// ─── JWT PAYLOAD ────────────────────────────────────────────────
 export interface JwtPayload {
   id: number;
   nombre: string;
   correo: string;
   rol: 'admin' | 'usuario';
+  id_vivienda?: number;
 }

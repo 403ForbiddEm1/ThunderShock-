@@ -1,67 +1,123 @@
 // ╔══════════════════════════════════════════════════════════════╗
-// ║  ThunderShock — Controlador de Autenticación                ║
-// ║  Login + Registro con roles (admin/usuario)                 ║
+// ║  ThunderShock — Controlador de Autenticación (Prisma + JWT)  ║
+// ║  Bcrypt auto-upgrade, comparación en tiempo constante,       ║
+// ║  transacciones atómicas y auditoría de seguridad             ║
 // ╚══════════════════════════════════════════════════════════════╝
-import { Request, Response } from 'express';
+
+import crypto from 'node:crypto';
+import type { Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import pool from '../config/db';
+import prisma from '../config/prisma';
+import { env } from '../config/env';
+import { authEventsTotal } from '../telemetry/metrics';
+import { registrarAuditoria } from '../services/audit.service';
+import { catalogCache, tenantCache } from '../utils/cache';
 import type { JwtPayload } from '../types';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'thundershock_secret_key_2026';
-const CLAVE_SECRETA_ADMIN = '32577915';
+function safeTimingEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
-// ─── LOGIN ──────────────────────────────────────────────────────
-export const login = async (req: Request, res: Response): Promise<void> => {
+// ─── POST /api/auth/login ───────────────────────────────────────
+export const login = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
     const { usuario, contraseña, rol } = req.body;
 
-    if (!usuario || !contraseña) {
-      res.status(400).json({ mensaje: 'Usuario y contraseña son requeridos' });
-      return;
-    }
+    const user = await prisma.usuario.findFirst({
+      where: {
+        activo: true,
+        OR: [
+          { nombre: usuario },
+          { correo: usuario.toLowerCase() },
+        ],
+        ...(rol ? { rol } : {}),
+      },
+      include: {
+        viviendas: {
+          select: { id_vivienda: true },
+          orderBy: { id_vivienda: 'asc' },
+          take: 1,
+        },
+      },
+    });
 
-    let query = 'SELECT * FROM usuarios WHERE (nombre = ? OR correo = ?) AND activo = 1';
-    const params: any[] = [usuario, usuario];
-
-    if (rol) {
-      query += ' AND rol = ?';
-      params.push(rol);
-    }
-
-    const [rows] = await pool.query(query, params);
-    const usuarios = rows as any[];
-
-    if (usuarios.length === 0) {
+    if (!user) {
+      authEventsTotal.inc({ event: 'login_failed' });
+      registrarAuditoria({
+        accion: 'AUTH_LOGIN_FALLIDO',
+        recurso: 'usuarios',
+        detalles: { usuario_intentado: usuario, motivo: 'usuario_no_encontrado' },
+      });
       res.status(401).json({ mensaje: 'Usuario o contraseña incorrectos' });
       return;
     }
 
-    const user = usuarios[0];
-
-    // Comparar contraseña — soporta tanto hash bcrypt como texto plano (datos legacy)
     let validPassword = false;
-    if (user.contraseña.startsWith('$2')) {
-      validPassword = await bcrypt.compare(contraseña, user.contraseña);
+    let requiresRehash = false;
+
+    if (user.contrasena.startsWith('$2')) {
+      validPassword = await bcrypt.compare(contraseña, user.contrasena);
     } else {
-      // Contraseña en texto plano (datos existentes en la BD)
-      validPassword = user.contraseña === contraseña;
+      // Migración transparente: si algún usuario legacy quedó en texto plano, se valida y re-hashea de inmediato
+      validPassword = safeTimingEqual(user.contrasena, contraseña);
+      requiresRehash = validPassword;
     }
 
     if (!validPassword) {
+      authEventsTotal.inc({ event: 'login_failed' });
+      registrarAuditoria({
+        idUsuario: user.id_usuario,
+        accion: 'AUTH_LOGIN_FALLIDO',
+        recurso: 'usuarios',
+        recursoId: user.id_usuario,
+        detalles: { motivo: 'credenciales_invalidas' },
+      });
       res.status(401).json({ mensaje: 'Usuario o contraseña incorrectos' });
       return;
     }
 
-    // Generar JWT
+    if (requiresRehash) {
+      const upgradedHash = await bcrypt.hash(contraseña, env.BCRYPT_ROUNDS);
+      await prisma.usuario.update({
+        where: { id_usuario: user.id_usuario },
+        data: { contrasena: upgradedHash },
+      });
+    }
+
+    const viviendaId = user.viviendas[0]?.id_vivienda;
+    if (viviendaId) {
+      tenantCache.set(`user:${user.id_usuario}`, viviendaId);
+    }
+
     const payload: JwtPayload = {
       id: user.id_usuario,
       nombre: user.nombre,
       correo: user.correo,
       rol: user.rol,
+      ...(viviendaId ? { id_vivienda: viviendaId } : {}),
     };
 
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: 86400 });
+    const token = jwt.sign(payload, env.JWT_SECRET, {
+      algorithm: 'HS256',
+      expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+    });
+
+    authEventsTotal.inc({ event: 'login_success' });
+    registrarAuditoria({
+      idUsuario: user.id_usuario,
+      accion: 'AUTH_LOGIN_EXITOSO',
+      recurso: 'usuarios',
+      recursoId: user.id_usuario,
+      detalles: { rol: user.rol, id_vivienda: viviendaId ?? null },
+    });
 
     res.json({
       mensaje: 'Login exitoso',
@@ -74,108 +130,147 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       },
     });
   } catch (error) {
-    console.error('Error en login:', error);
-    res.status(500).json({ mensaje: 'Error interno del servidor' });
+    next(error);
   }
 };
 
-// ─── REGISTRO ───────────────────────────────────────────────────
-export const register = async (req: Request, res: Response): Promise<void> => {
+// ─── POST /api/auth/register ────────────────────────────────────
+export const register = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
     const { nombre, correo, contraseña, rol, clave_secreta, id_vivienda } = req.body;
 
-    // Validar campos obligatorios
-    if (!nombre || !correo || !contraseña || !rol) {
-      res.status(400).json({ mensaje: 'Nombre, correo, contraseña y rol son obligatorios' });
-      return;
-    }
-
-    // Validar rol
-    if (rol !== 'admin' && rol !== 'usuario') {
-      res.status(400).json({ mensaje: 'El rol debe ser "admin" o "usuario"' });
-      return;
-    }
-
-    // Si es admin: verificar clave secreta
     if (rol === 'admin') {
-      if (!clave_secreta || clave_secreta !== CLAVE_SECRETA_ADMIN) {
+      if (!clave_secreta || !safeTimingEqual(clave_secreta, env.ADMIN_SECRET_KEY)) {
+        authEventsTotal.inc({ event: 'forbidden' });
+        registrarAuditoria({
+          accion: 'AUTH_REGISTRO_ADMIN_DENEGADO',
+          recurso: 'usuarios',
+          detalles: { correo },
+        });
         res.status(403).json({ mensaje: 'Clave secreta de administrador incorrecta' });
         return;
       }
     }
 
-    // Si es usuario: debe seleccionar vivienda
     if (rol === 'usuario' && !id_vivienda) {
       res.status(400).json({ mensaje: 'Los usuarios deben seleccionar una vivienda' });
       return;
     }
 
-    // Verificar que el correo no exista
-    const [existing] = await pool.query(
-      'SELECT id_usuario FROM usuarios WHERE correo = ?',
-      [correo]
-    );
-    if ((existing as any[]).length > 0) {
+    const existing = await prisma.usuario.findUnique({
+      where: { correo },
+      select: { id_usuario: true },
+    });
+
+    if (existing) {
       res.status(400).json({ mensaje: 'El correo ya está registrado' });
       return;
     }
 
-    // Hashear contraseña
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(contraseña, salt);
-
-    // Insertar usuario
-    const [result] = await pool.query(
-      `INSERT INTO usuarios (nombre, correo, contraseña, rol, fecha_creacion, activo)
-       VALUES (?, ?, ?, ?, NOW(), 1)`,
-      [nombre, correo, hashedPassword, rol]
-    ) as any;
-
-    const nuevoUsuarioId = result.insertId;
-
-    // Asociar la vivienda al usuario recién creado
     if (rol === 'usuario' && id_vivienda) {
-      await pool.query(
-        'UPDATE viviendas SET id_usuario = ? WHERE id_vivienda = ?',
-        [nuevoUsuarioId, id_vivienda]
-      );
+      const vivExists = await prisma.vivienda.findUnique({
+        where: { id_vivienda },
+        select: { id_vivienda: true },
+      });
+      if (!vivExists) {
+        res.status(404).json({ mensaje: 'La vivienda seleccionada no existe' });
+        return;
+      }
     }
 
-    // Generar token automáticamente después del registro
+    const hashedPassword = await bcrypt.hash(contraseña, env.BCRYPT_ROUNDS);
+
+    // Transacción atómica: crear usuario y asociar vivienda
+    const nuevoUsuario = await prisma.$transaction(async (tx) => {
+      const created = await tx.usuario.create({
+        data: {
+          nombre,
+          correo,
+          contrasena: hashedPassword,
+          rol,
+          activo: true,
+        },
+      });
+
+      if (rol === 'usuario' && id_vivienda) {
+        await tx.vivienda.update({
+          where: { id_vivienda },
+          data: { id_usuario: created.id_usuario },
+        });
+      }
+
+      return created;
+    });
+
+    catalogCache.invalidate('public:viviendas');
+    if (id_vivienda) {
+      tenantCache.set(`user:${nuevoUsuario.id_usuario}`, id_vivienda);
+    }
+
     const payload: JwtPayload = {
-      id: nuevoUsuarioId,
-      nombre,
-      correo,
-      rol,
+      id: nuevoUsuario.id_usuario,
+      nombre: nuevoUsuario.nombre,
+      correo: nuevoUsuario.correo,
+      rol: nuevoUsuario.rol,
+      ...(id_vivienda ? { id_vivienda } : {}),
     };
 
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: 86400 });
+    const token = jwt.sign(payload, env.JWT_SECRET, {
+      algorithm: 'HS256',
+      expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+    });
+
+    authEventsTotal.inc({ event: 'register_success' });
+    registrarAuditoria({
+      idUsuario: nuevoUsuario.id_usuario,
+      accion: 'AUTH_USUARIO_REGISTRADO',
+      recurso: 'usuarios',
+      recursoId: nuevoUsuario.id_usuario,
+      detalles: { rol, id_vivienda: id_vivienda ?? null },
+    });
 
     res.status(201).json({
       mensaje: 'Usuario registrado exitosamente',
       token,
       usuario: {
-        id: nuevoUsuarioId,
-        nombre,
-        correo,
-        rol,
+        id: nuevoUsuario.id_usuario,
+        nombre: nuevoUsuario.nombre,
+        correo: nuevoUsuario.correo,
+        rol: nuevoUsuario.rol,
       },
     });
   } catch (error) {
-    console.error('Error en registro:', error);
-    res.status(500).json({ mensaje: 'Error interno del servidor' });
+    next(error);
   }
 };
 
-// ─── OBTENER VIVIENDAS (para el select del registro de usuario) ──
-export const getViviendas = async (_req: Request, res: Response): Promise<void> => {
+// ─── GET /api/auth/viviendas ────────────────────────────────────
+// Omite dirección exacta en endpoint público para no exponer PII innecesaria
+export const getViviendas = async (
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
-    const [rows] = await pool.query(
-      'SELECT id_vivienda, nombre_vivienda, direccion, ciudad FROM viviendas'
+    const viviendas = await catalogCache.getOrSet(
+      'public:viviendas',
+      () =>
+        prisma.vivienda.findMany({
+          select: {
+            id_vivienda: true,
+            nombre_vivienda: true,
+            ciudad: true,
+          },
+          orderBy: { id_vivienda: 'asc' },
+        }),
+      2 * 60 * 1000
     );
-    res.json(rows);
+    res.json(viviendas);
   } catch (error) {
-    console.error('Error al obtener viviendas:', error);
-    res.status(500).json({ mensaje: 'Error al obtener viviendas' });
+    next(error);
   }
 };

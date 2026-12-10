@@ -195,7 +195,9 @@ const COLORES_CATEGORIA: Record<string, string> = {
   climatizacion: '#3b82f6',
   Entretenimiento: '#8b5cf6',
   'Carga/electronicos': '#06b6d4',
+  Iluminacion: '#f59e0b',
   'Iluminacion ': '#f59e0b',
+  Electrodomesticos: '#ef4444',
   'Electrodomesticos ': '#ef4444',
   Otros: '#6b7280',
 };

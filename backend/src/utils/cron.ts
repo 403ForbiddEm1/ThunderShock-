@@ -1,154 +1,195 @@
 // ╔══════════════════════════════════════════════════════════════╗
-// ║  ThunderShock — Motor de Cálculo Diario (Cron)              ║
-// ║  Calcula y guarda resumen en consumo_diario                 ║
+// ║  ThunderShock — Motor de Cálculo Diario Multi-Vivienda       ║
+// ║  Usa Prisma Upsert, métricas Prometheus y apagado limpio     ║
 // ╚══════════════════════════════════════════════════════════════╝
 
-import cron from 'node-cron';
-import pool from '../config/db';
+import cron, { ScheduledTask } from 'node-cron';
+import prisma from '../config/prisma';
 import { calcularConsumoTotal } from './calculosElectricos';
+import { getDayBounds, parseDateOnly } from './fechas';
+import { obtenerTarifaActual } from '../services/tarifa.service';
+import { logger } from '../telemetry/logger';
+import { cronRunsTotal, cronDurationSeconds } from '../telemetry/metrics';
+
+let scheduledCronTask: ScheduledTask | null = null;
+
+async function procesarConsumoVivienda(
+  viviendaId: number,
+  fechaStr: string
+): Promise<void> {
+  const { start, end } = getDayBounds(fechaStr);
+  const fechaDate = parseDateOnly(fechaStr);
+
+  const registros = await prisma.registroConsumo.findMany({
+    where: {
+      fecha: { gte: start, lte: end },
+      equipo: { habitacion: { id_vivienda: viviendaId } },
+    },
+    select: {
+      consumo_kwh: true,
+      id_equipo: true,
+      equipo: {
+        select: {
+          nombre_equipo: true,
+          categoria: { select: { nombre_categoria: true } },
+          fase: { select: { nombre_fase: true } },
+        },
+      },
+    },
+  });
+
+  if (registros.length === 0) {
+    logger.debug({ viviendaId, fecha: fechaStr }, 'Motor diario: sin registros para procesar');
+    return;
+  }
+
+  const normalized = registros.map((r) => ({
+    consumo_kwh: Number(r.consumo_kwh),
+    id_equipo: r.id_equipo,
+    nombre_equipo: r.equipo.nombre_equipo,
+    nombre_categoria: r.equipo.categoria.nombre_categoria.trim(),
+    nombre_fase: r.equipo.fase.nombre_fase,
+  }));
+
+  const totalKwh = calcularConsumoTotal(normalized);
+
+  let faseAKwh = 0;
+  let faseBKwh = 0;
+  const consumoPorCat: Record<string, number> = {};
+  const consumoPorEquipo: Record<number, { nombre: string; total: number }> = {};
+
+  for (const r of normalized) {
+    if (r.nombre_fase === 'Fase a') faseAKwh += r.consumo_kwh;
+    else if (r.nombre_fase === 'Fase b') faseBKwh += r.consumo_kwh;
+    else {
+      faseAKwh += r.consumo_kwh / 2;
+      faseBKwh += r.consumo_kwh / 2;
+    }
+
+    consumoPorCat[r.nombre_categoria] =
+      (consumoPorCat[r.nombre_categoria] || 0) + r.consumo_kwh;
+
+    if (!consumoPorEquipo[r.id_equipo]) {
+      consumoPorEquipo[r.id_equipo] = { nombre: r.nombre_equipo, total: 0 };
+    }
+    consumoPorEquipo[r.id_equipo].total += r.consumo_kwh;
+  }
+
+  const catMayor = Object.entries(consumoPorCat).sort((a, b) => b[1] - a[1])[0];
+  const equipoMayor = Object.values(consumoPorEquipo).sort(
+    (a, b) => b.total - a.total
+  )[0];
+
+  const tarifa = await obtenerTarifaActual(viviendaId);
+  const costoBs = Number((totalKwh * tarifa).toFixed(2));
+
+  await prisma.consumoDiario.upsert({
+    where: {
+      id_vivienda_fecha: {
+        id_vivienda: viviendaId,
+        fecha: fechaDate,
+      },
+    },
+    update: {
+      total_kwh: totalKwh,
+      tarifa_bs: tarifa,
+      costo_bs: costoBs,
+      fase_a_kwh: Number(faseAKwh.toFixed(3)),
+      fase_b_kwh: Number(faseBKwh.toFixed(3)),
+      categoria_mayor_consumo: catMayor ? catMayor[0] : '',
+      equipo_mayor_consumo: equipoMayor ? equipoMayor.nombre : '',
+    },
+    create: {
+      id_vivienda: viviendaId,
+      fecha: fechaDate,
+      total_kwh: totalKwh,
+      tarifa_bs: tarifa,
+      costo_bs: costoBs,
+      fase_a_kwh: Number(faseAKwh.toFixed(3)),
+      fase_b_kwh: Number(faseBKwh.toFixed(3)),
+      categoria_mayor_consumo: catMayor ? catMayor[0] : '',
+      equipo_mayor_consumo: equipoMayor ? equipoMayor.nombre : '',
+    },
+  });
+
+  logger.info(
+    { viviendaId, fecha: fechaStr, totalKwh, costoBs },
+    'Motor diario completado para vivienda'
+  );
+}
 
 // ─── FUNCIÓN PRINCIPAL DEL MOTOR ────────────────────────────────
 export async function ejecutarMotorDiario(fecha?: string): Promise<void> {
   const fechaCalculo = fecha || new Date().toISOString().slice(0, 10);
-  console.log(`Motor de cálculo: procesando ${fechaCalculo}...`);
+  const start = process.hrtime.bigint();
 
   try {
-    const [registrosRows] = await pool.query(`
-      SELECT 
-        rc.consumo_kwh, rc.id_equipo,
-        e.nombre_equipo, e.potencia_w, e.id_fase, e.id_categoria,
-        c.nombre_categoria, f.nombre_fase
-      FROM registros_consumo rc
-      JOIN equipos e ON rc.id_equipo = e.id_equipo
-      JOIN categorias c ON e.id_categoria = c.id_categoria
-      JOIN fases f ON e.id_fase = f.id_fase
-      WHERE DATE(rc.fecha) = ?
-    `, [fechaCalculo]);
-
-    const registros = registrosRows as any[];
-
-    if (registros.length === 0) {
-      console.log(`Motor: sin registros para ${fechaCalculo}`);
-      return;
-    }
-
-    // 2. Total kWh — calcularConsumoTotal ya tiene el parseFloat interno
-    const totalKwh = calcularConsumoTotal(registros);
-
-    // 3. Consumo por fase — CORRECCIÓN: parseFloat en consumo_kwh (MySQL lo devuelve como string)
-    let faseAKwh = 0, faseBKwh = 0;
-    registros.forEach((r: any) => {
-      const kwh = parseFloat(r.consumo_kwh);
-      if (r.nombre_fase === 'Fase a') {
-        faseAKwh += kwh;
-      } else if (r.nombre_fase === 'Fase b') {
-        faseBKwh += kwh;
-      } else if (r.nombre_fase === 'Fase a+b') {
-        faseAKwh += kwh / 2;
-        faseBKwh += kwh / 2;
-      }
+    const viviendas = await prisma.vivienda.findMany({
+      select: { id_vivienda: true },
     });
 
-    // 4. Categoría mayor consumo — CORRECCIÓN: parseFloat
-    const consumoPorCat: Record<string, number> = {};
-    registros.forEach((r: any) => {
-      const cat = r.nombre_categoria.trim();
-      consumoPorCat[cat] = (consumoPorCat[cat] || 0) + parseFloat(r.consumo_kwh);
-    });
-    const catMayor = Object.entries(consumoPorCat)
-      .sort((a, b) => b[1] - a[1])[0];
-
-    // 5. Equipo mayor consumo — CORRECCIÓN: parseFloat
-    const consumoPorEquipo: Record<string, { nombre: string; total: number }> = {};
-    registros.forEach((r: any) => {
-      if (!consumoPorEquipo[r.id_equipo]) {
-        consumoPorEquipo[r.id_equipo] = { nombre: r.nombre_equipo, total: 0 };
-      }
-      consumoPorEquipo[r.id_equipo].total += parseFloat(r.consumo_kwh);
-    });
-    const equipoMayor = Object.values(consumoPorEquipo)
-      .sort((a, b) => b.total - a.total)[0];
-
-    // 6. Obtener tarifa
-    let tarifa = 9.50;
-    const [tarifaRows] = await pool.query(
-      'SELECT tarifa_bs FROM consumo_diario WHERE tarifa_bs > 0 ORDER BY fecha DESC LIMIT 1'
-    );
-    if ((tarifaRows as any[]).length > 0) {
-      tarifa = parseFloat((tarifaRows as any[])[0].tarifa_bs);
+    for (const v of viviendas) {
+      await procesarConsumoVivienda(v.id_vivienda, fechaCalculo);
     }
 
-    const costoBs = parseFloat((totalKwh * tarifa).toFixed(2));
-
-    // 7. Insertar o actualizar en consumo_diario
-    const [existing] = await pool.query(
-      'SELECT id_consumo_diario FROM consumo_diario WHERE fecha = ? AND id_vivienda = 1',
-      [fechaCalculo]
-    );
-
-    if ((existing as any[]).length > 0) {
-      await pool.query(
-        `UPDATE consumo_diario SET 
-          total_kwh = ?,
-          tarifa_bs = ?,
-          costo_bs = ?,
-          fase_a_kwh = ?,
-          fase_b_kwh = ?,
-          categoria_mayor_consumo = ?,
-          equipo_mayor_consumo = ?
-        WHERE fecha = ? AND id_vivienda = 1`,
-        [
-          totalKwh, tarifa, costoBs,
-          parseFloat(faseAKwh.toFixed(3)),
-          parseFloat(faseBKwh.toFixed(3)),
-          catMayor ? catMayor[0] : '',
-          equipoMayor ? equipoMayor.nombre : '',
-          fechaCalculo,
-        ]
-      );
-    } else {
-      await pool.query(
-        `INSERT INTO consumo_diario 
-          (id_vivienda, fecha, total_kwh, tarifa_bs, costo_bs, fase_a_kwh, fase_b_kwh, categoria_mayor_consumo, equipo_mayor_consumo)
-        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          fechaCalculo, totalKwh, tarifa, costoBs,
-          parseFloat(faseAKwh.toFixed(3)),
-          parseFloat(faseBKwh.toFixed(3)),
-          catMayor ? catMayor[0] : '',
-          equipoMayor ? equipoMayor.nombre : '',
-        ]
-      );
-    }
-
-    console.log(`Motor: ${fechaCalculo} calculado -> ${totalKwh} kWh, ${costoBs} Bs`);
+    const durationSec = Number(process.hrtime.bigint() - start) / 1_000_000_000;
+    cronRunsTotal.inc({ status: 'success' });
+    cronDurationSeconds.observe(durationSec);
   } catch (error) {
-    console.error('Motor de cálculo — Error:', error);
+    cronRunsTotal.inc({ status: 'error' });
+    logger.error(
+      { err: error instanceof Error ? error.message : String(error), fecha: fechaCalculo },
+      'Error en ejecución del motor de cálculo diario'
+    );
   }
 }
 
 // ─── PROGRAMADOR DE TAREAS ──────────────────────────────────────
 export function iniciarCronMotor(): void {
-  console.log('Motor de cálculo programado (cada día a las 23:59)');
+  logger.info('Motor de cálculo diario programado (todos los días a las 23:59)');
 
-  cron.schedule('59 23 * * *', async () => {
-    console.log('Ejecutando motor de cálculo diario (programado)...');
+  scheduledCronTask = cron.schedule('59 23 * * *', async () => {
+    logger.info('Ejecutando motor de cálculo diario programado...');
     await ejecutarMotorDiario();
   });
 
-  setTimeout(async () => {
-    const ayer = new Date();
-    ayer.setDate(ayer.getDate() - 1);
-    const fechaAyer = ayer.toISOString().slice(0, 10);
+  // Verificación diferida de datos pendientes del día anterior (si la BD ya está conectada)
+  const startupTimer = setTimeout(async () => {
+    try {
+      const ayer = new Date();
+      ayer.setDate(ayer.getDate() - 1);
+      const fechaAyer = ayer.toISOString().slice(0, 10);
+      const fechaDate = parseDateOnly(fechaAyer);
 
-    const [existing] = await pool.query(
-      'SELECT id_consumo_diario FROM consumo_diario WHERE fecha = ? AND id_vivienda = 1',
-      [fechaAyer]
-    );
+      const viviendas = await prisma.vivienda.findMany({
+        select: { id_vivienda: true },
+      });
 
-    if ((existing as any[]).length === 0) {
-      console.log(`Motor: calculando datos pendientes de ${fechaAyer}...`);
-      await ejecutarMotorDiario(fechaAyer);
+      for (const v of viviendas) {
+        const existe = await prisma.consumoDiario.findUnique({
+          where: {
+            id_vivienda_fecha: {
+              id_vivienda: v.id_vivienda,
+              fecha: fechaDate,
+            },
+          },
+          select: { id_consumo_diario: true },
+        });
+
+        if (!existe) {
+          await procesarConsumoVivienda(v.id_vivienda, fechaAyer);
+        }
+      }
+    } catch {
+      logger.debug('Verificación inicial de cron omitida (PostgreSQL aún no conectado)');
     }
   }, 5000);
+  startupTimer.unref();
+}
+
+export function detenerCronMotor(): void {
+  if (scheduledCronTask) {
+    scheduledCronTask.stop();
+    scheduledCronTask = null;
+  }
 }

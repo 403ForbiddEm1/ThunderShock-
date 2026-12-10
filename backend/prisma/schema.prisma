@@ -1,0 +1,196 @@
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  ThunderShock — Esquema PostgreSQL con Prisma ORM           ║
+// ║  Compatible con PostgreSQL Local y Neon Serverless Postgres ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  // Para Neon: usa la URL con -pooler (?pgbouncer=true&connect_timeout=15)
+  url       = env("DATABASE_URL")
+  // Para Neon: usa la URL directa sin -pooler (requerida para migraciones)
+  directUrl = env("DIRECT_URL")
+}
+
+enum RolUsuario {
+  admin
+  usuario
+
+  @@map("rol_usuario")
+}
+
+model Usuario {
+  id_usuario     Int        @id @default(autoincrement())
+  nombre         String     @db.VarChar(60)
+  correo         String     @unique @db.VarChar(100)
+  contrasena     String     @map("contraseña") @db.VarChar(255)
+  rol            RolUsuario @default(usuario)
+  fecha_creacion DateTime   @default(now())
+  activo         Boolean    @default(true)
+
+  viviendas  Vivienda[]
+  audit_logs AuditLog[]
+
+  @@index([nombre])
+  @@map("usuarios")
+}
+
+model Vivienda {
+  id_vivienda     Int      @id @default(autoincrement())
+  nombre_vivienda String   @db.VarChar(60)
+  direccion       String?  @db.VarChar(150)
+  ciudad          String   @db.VarChar(60)
+  id_usuario      Int
+  fecha_creacion  DateTime @default(now())
+
+  usuario             Usuario             @relation(fields: [id_usuario], references: [id_usuario], onDelete: Restrict)
+  habitaciones        Habitacion[]
+  consumos_diarios    ConsumoDiario[]
+  telemetria_lecturas TelemetriaLectura[]
+
+  @@index([id_usuario])
+  @@map("viviendas")
+}
+
+model Habitacion {
+  id_habitacion Int    @id @default(autoincrement())
+  nombre        String @db.VarChar(60)
+  id_vivienda   Int
+
+  vivienda Vivienda @relation(fields: [id_vivienda], references: [id_vivienda], onDelete: Cascade)
+  equipos  Equipo[]
+
+  @@index([id_vivienda])
+  @@map("habitaciones")
+}
+
+model Categoria {
+  id_categoria     Int    @id @default(autoincrement())
+  nombre_categoria String @db.VarChar(50)
+
+  equipos Equipo[]
+
+  @@map("categorias")
+}
+
+model Fase {
+  id_fase     Int     @id @default(autoincrement())
+  nombre_fase String  @db.VarChar(30)
+  descripcion String? @db.VarChar(100)
+
+  equipos Equipo[]
+
+  @@map("fases")
+}
+
+model Equipo {
+  id_equipo      Int       @id @default(autoincrement())
+  nombre_equipo  String    @db.VarChar(100)
+  potencia_w     Int
+  voltaje        Int
+  corriente_a    Decimal   @db.Decimal(10, 2)
+  referencia     String?   @db.VarChar(120)
+  id_categoria   Int
+  id_habitacion  Int
+  id_fase        Int
+  activo         Boolean   @default(true)
+  hora_encendido DateTime?
+
+  categoria           Categoria           @relation(fields: [id_categoria], references: [id_categoria], onDelete: Restrict)
+  habitacion          Habitacion          @relation(fields: [id_habitacion], references: [id_habitacion], onDelete: Cascade)
+  fase                Fase                @relation(fields: [id_fase], references: [id_fase], onDelete: Restrict)
+  registros_consumo   RegistroConsumo[]
+  telemetria_lecturas TelemetriaLectura[]
+
+  @@index([id_habitacion, activo])
+  @@index([id_categoria])
+  @@index([id_fase])
+  @@map("equipos")
+}
+
+model RegistroConsumo {
+  id_registro    Int      @id @default(autoincrement())
+  id_equipo      Int
+  fecha          DateTime
+  hora_inicio    DateTime
+  hora_fin       DateTime
+  minutos_activo String   @db.VarChar(15)
+  consumo_kwh    Decimal  @db.Decimal(11, 3)
+  creado_en      DateTime @default(now()) @updatedAt
+
+  equipo Equipo @relation(fields: [id_equipo], references: [id_equipo], onDelete: Cascade)
+
+  @@index([fecha])
+  @@index([id_equipo, fecha])
+  @@map("registros_consumo")
+}
+
+model ConsumoDiario {
+  id_consumo_diario       Int      @id @default(autoincrement())
+  id_vivienda             Int
+  fecha                   DateTime @db.Date
+  total_kwh               Decimal? @db.Decimal(10, 3)
+  tarifa_bs               Decimal? @db.Decimal(10, 2)
+  tasa_dolar              Decimal? @db.Decimal(10, 4)
+  costo_bs                Decimal? @db.Decimal(10, 2)
+  costo_usd               Decimal? @db.Decimal(10, 2)
+  fase_a_kwh              Decimal? @db.Decimal(10, 3)
+  fase_b_kwh              Decimal? @db.Decimal(10, 3)
+  categoria_mayor_consumo String   @default("") @db.VarChar(50)
+  equipo_mayor_consumo    String   @default("") @db.VarChar(100)
+  creado_en               DateTime @default(now()) @updatedAt
+
+  vivienda Vivienda @relation(fields: [id_vivienda], references: [id_vivienda], onDelete: Cascade)
+
+  @@unique([id_vivienda, fecha])
+  @@index([fecha])
+  @@map("consumo_diario")
+}
+
+// ─── AUDITORÍA DE SEGURIDAD Y CONTROL ───────────────────────────
+model AuditLog {
+  id_audit   Int      @id @default(autoincrement())
+  id_usuario Int?
+  accion     String   @db.VarChar(80)
+  recurso    String   @db.VarChar(60)
+  recurso_id String?  @db.VarChar(60)
+  ip         String?  @db.VarChar(64)
+  user_agent String?  @db.VarChar(255)
+  request_id String?  @db.VarChar(64)
+  detalles   Json?
+  creado_en  DateTime @default(now())
+
+  usuario Usuario? @relation(fields: [id_usuario], references: [id_usuario], onDelete: SetNull)
+
+  @@index([creado_en])
+  @@index([id_usuario, creado_en])
+  @@index([accion])
+  @@map("audit_logs")
+}
+
+// ─── TELEMETRÍA ELÉCTRICA / SENSORES EN TIEMPO REAL ─────────────
+model TelemetriaLectura {
+  id_lectura       Int      @id @default(autoincrement())
+  id_vivienda      Int
+  id_equipo        Int?
+  voltaje_v        Decimal  @db.Decimal(7, 2)
+  corriente_a      Decimal  @db.Decimal(8, 3)
+  potencia_w       Decimal  @db.Decimal(10, 2)
+  factor_potencia  Decimal? @db.Decimal(4, 3)
+  frecuencia_hz    Decimal? @db.Decimal(5, 2)
+  temperatura_c    Decimal? @db.Decimal(5, 2)
+  desbalance_pct   Decimal? @db.Decimal(5, 2)
+  anomalia         Boolean  @default(false)
+  detalle_anomalia String?  @db.VarChar(160)
+  creado_en        DateTime @default(now())
+
+  vivienda Vivienda @relation(fields: [id_vivienda], references: [id_vivienda], onDelete: Cascade)
+  equipo   Equipo?  @relation(fields: [id_equipo], references: [id_equipo], onDelete: SetNull)
+
+  @@index([id_vivienda, creado_en])
+  @@index([anomalia, creado_en])
+  @@map("telemetria_lecturas")
+}

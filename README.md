@@ -1,6 +1,6 @@
 # ⚡ ThunderShock v2.0 — Sistema de Monitoreo y Control Eléctrico Residencial
 
-Plataforma integral **Full-Stack** para el monitoreo energético en tiempo real, balanceo de fases bifásicas (`120V / 240V`), control remoto de cargas, análisis matemático de consumo y **telemetría avanzada**, construida con **React + TypeScript** en el frontend y **Node.js + Express + Prisma ORM + PostgreSQL (Neon Ready)** en el backend.
+Plataforma integral **Full-Stack** para el monitoreo energético en tiempo real, balanceo de fases bifásicas (`120V / 240V`), control remoto de cargas, análisis matemático de consumo y **telemetría**, construida con **React + TypeScript** en el frontend y **Node.js + Express + Prisma ORM + PostgreSQL (Neon Ready)** en el backend.
 
 ---
 
@@ -27,44 +27,39 @@ Plataforma integral **Full-Stack** para el monitoreo energético en tiempo real,
 * **Mapa Térmico por Habitación (`Esquema`)**: Visualización interactiva del consumo por zona residencial y distribución porcentual.
 * **Cuadro de Cargas Bifásico (`Fase A`, `Fase B`, `Fase A+B`)**: Gestión CRUD de equipos eléctricos, cálculo de amperaje por fase, detección de asimetría y actualización de tarifa eléctrica.
 * **Historial Energético Mensual y Diario**: Calendario térmico mensual, comparativas semanales, desglose horario por día y motor `cron` automático multi-vivienda (`23:59`).
-* **Observabilidad y Telemetría Industrial**: Métricas **Prometheus**, logs estructurados JSON con **Pino**, trazabilidad distribuida **W3C TraceContext / OTLP**, ingesta de sensores eléctricos con detección de anomalías y bitácora de auditoría (`audit_logs`).
+* **Observabilidad y Telemetría**: Métricas **Prometheus**, logs estructurados JSON con **Pino**, trazabilidad distribuida **W3C TraceContext / OTLP**, ingesta de sensores eléctricos con detección de anomalías y bitácora de auditoría (`audit_logs`).
 
 ---
 
 ## 🏗️ Arquitectura del Sistema
 
-```mermaid
-flowchart LR
-    UI["Frontend React 19 + Vite\n(CSP · JWT Session · Lazy Chunks)"]
-    API["Backend Express + TypeScript\n(Helmet · Rate Limit · Zod · RBAC)"]
-    CACHE["Caché TTL en Memoria\n(Catálogos · Tenants · Tarifas)"]
-    PRISMA["Prisma ORM v6\n(Transacciones · Telemetría SQL)"]
-    PG[("PostgreSQL 18 / Neon\n(Pooled + Direct URL)")]
-    OBS["Observabilidad\n(Pino · Prometheus /metrics · OTLP)"]
-
-    UI <-->|"HTTPS / JSON + X-Request-Id"| API
-    API <--> CACHE
-    API <--> PRISMA
-    PRISMA <--> PG
-    API --> OBS
-    PRISMA -->|"Slow Query & Latency"| OBS
+```text
+  Frontend (React 19 + Vite)
+  CSP, sesión JWT, carga diferida
+            |
+            |  HTTPS / JSON  (X-Request-Id)
+            v
+  Backend (Express + TypeScript)
+  Helmet, Rate Limit, Zod, RBAC
+       |                |
+       v                v
+  Caché TTL en      Prisma ORM 6 ----> PostgreSQL / Neon
+  memoria           (transacciones)    (URL pooled + directa)
+       |                |
+       +-------+--------+
+               v
+  Telemetría: Pino, Prometheus (/api/metrics), OTLP
 ```
 
 ### Modelo Entidad-Relación (PostgreSQL / Prisma)
 
-```mermaid
-erDiagram
-    USUARIOS ||--o{ VIVIENDAS : "posee"
-    USUARIOS ||--o{ AUDIT_LOGS : "genera"
-    VIVIENDAS ||--o{ HABITACIONES : "contiene"
-    VIVIENDAS ||--o{ CONSUMO_DIARIO : "resume"
-    VIVIENDAS ||--o{ TELEMETRIA_LECTURAS : "monitorea"
-    HABITACIONES ||--o{ EQUIPOS : "aloja"
-    CATEGORIAS ||--o{ EQUIPOS : "clasifica"
-    FASES ||--o{ EQUIPOS : "alimenta"
-    EQUIPOS ||--o{ REGISTROS_CONSUMO : "registra"
-    EQUIPOS ||--o{ TELEMETRIA_LECTURAS : "reporta"
-```
+| Entidad | Relación |
+| :--- | :--- |
+| `usuarios` | 1 → N `viviendas`, 1 → N `audit_logs` |
+| `viviendas` | 1 → N `habitaciones`, `consumo_diario`, `telemetria_lecturas` |
+| `habitaciones` | 1 → N `equipos` |
+| `categorias` / `fases` | 1 → N `equipos` |
+| `equipos` | 1 → N `registros_consumo`, `telemetria_lecturas` |
 
 ---
 
@@ -116,6 +111,8 @@ ThunderShock/
 │   ├── index.html               # Preloader instantáneo + políticas CSP
 │   └── vite.config.ts           # Cabeceras HTTP de seguridad y build optimizado
 ├── .gitignore
+├── Diccionario de Datos de Base de Datos.xlsx
+├── ThunderShock Modelo E-R.png
 └── README.md
 ```
 

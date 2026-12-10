@@ -116,12 +116,12 @@ async function resetPostgresSequences(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const sqlPath = path.resolve(__dirname, '../../database/casa.sql');
+  const sqlPath = path.resolve(__dirname, './casa.sql');
   if (!fs.existsSync(sqlPath)) {
     throw new Error(`No se encontró el archivo SQL origen en: ${sqlPath}`);
   }
 
-  console.log('Leyendo volcado origen database/casa.sql...');
+  console.log('Leyendo volcado origen prisma/casa.sql...');
   const sql = fs.readFileSync(sqlPath, 'utf8');
 
   // 1. Categorías

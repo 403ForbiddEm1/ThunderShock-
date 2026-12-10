@@ -14,6 +14,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
+import { LoadingScreen } from '@/components/layout';
 import { 
   getCuadroCargas, getCategorias, getFases,
   createEquipoCuadroCargas, updateEquipoCuadroCargas,
@@ -195,7 +196,7 @@ export function CuadroCargasPage() {
     }
   };
 
-  if (loading) return <div className="flex items-center justify-center min-h-screen"><div className="text-white text-lg">Cargando cuadro de cargas...</div></div>;
+  if (loading) return <LoadingScreen mode="inline" message="Cargando cuadro de cargas y fases..." />;
   if (error) return <div className="flex items-center justify-center min-h-screen"><div className="text-red-400 text-lg">{error}</div></div>;
 
   const { habitaciones: habitacionesConEquipos, totales } = cuadroData || { habitaciones: [], totales: {} };

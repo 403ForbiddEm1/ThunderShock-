@@ -21,7 +21,7 @@ const menuItems: { id: Pagina; label: string; icon: typeof Home }[] = [
 ];
 
 export function Sidebar({ paginaActual, diaSeleccionado, onNavegar }: SidebarProps) {
-  const { logout } = useAuth();
+  const { usuario, logout } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const handleNavegar = (pagina: Pagina) => {
@@ -55,9 +55,13 @@ export function Sidebar({ paginaActual, diaSeleccionado, onNavegar }: SidebarPro
           <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center">
             <User className="w-5 h-5 text-white" />
           </div>
-          <div>
-            <p className={`text-sm font-medium ${textColor}`}>Admin</p>
-            <p className={`text-xs ${textMuted}`}>Administrador</p>
+          <div className="min-w-0 flex-1">
+            <p className={`text-sm font-medium truncate ${textColor}`}>
+              {usuario?.nombre || 'Usuario'}
+            </p>
+            <p className={`text-xs ${textMuted}`}>
+              {usuario?.rol === 'admin' ? 'Administrador' : 'Usuario Residencial'}
+            </p>
           </div>
         </div>
       </div>

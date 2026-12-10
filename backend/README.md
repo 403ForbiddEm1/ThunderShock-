@@ -17,7 +17,7 @@ El proyecto ya incluye soporte nativo para el modelo de doble conexión de Neon 
    # Migraciones de Prisma (sin -pooler)
    DIRECT_URL="postgresql://USER:PASSWORD@ep-xxx.REGION.aws.neon.tech/neondb?sslmode=require"
    ```
-2. Aplica la migración inicial e importa todos los datos históricos de `database/casa.sql` (hasheando contraseñas automáticamente con `bcrypt`):
+2. Aplica la migración inicial e importa todos los datos históricos de `prisma/casa.sql` (hasheando contraseñas automáticamente con `bcrypt`):
    ```bash
    cd backend
    npm run db:setup
@@ -49,7 +49,7 @@ El proyecto ya incluye soporte nativo para el modelo de doble conexión de Neon 
 | `npm run prisma:validate` | Valida `prisma/schema.prisma` |
 | `npm run prisma:generate` | Genera el cliente tipado `@prisma/client` |
 | `npm run prisma:deploy` | Aplica las migraciones SQL de `prisma/migrations/` en PostgreSQL/Neon |
-| `npm run prisma:seed` | Importa `database/casa.sql`, deduplica `consumo_diario`, hashea contraseñas y sincroniza secuencias `SERIAL` |
+| `npm run prisma:seed` | Importa `prisma/casa.sql`, deduplica `consumo_diario`, hashea contraseñas y sincroniza secuencias `SERIAL` |
 | `npm run db:setup` | Ejecuta `prisma migrate deploy` + `prisma/seed.ts` en un solo paso |
 
 ---

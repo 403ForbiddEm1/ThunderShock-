@@ -10,6 +10,7 @@ import {
   ResponsiveContainer, ReferenceLine
 } from 'recharts';
 import { KPICard, EmergencyButton } from '@/components/kpi';
+import { LoadingScreen } from '@/components/layout';
 import { getDashboard, toggleDispositivo, corteGeneral } from '@/services/api';
 
 interface DashboardResponse {
@@ -286,11 +287,7 @@ export function HomePage() {
   }, []);
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-screen">
-        <div className="text-white text-lg">Cargando dashboard...</div>
-      </div>
-    );
+    return <LoadingScreen mode="inline" message="Sincronizando dashboard eléctrico..." />;
   }
 
   if (error || !dashboardData) {

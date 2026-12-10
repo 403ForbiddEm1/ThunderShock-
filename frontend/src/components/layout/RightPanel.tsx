@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { 
-  AlertTriangle, TrendingUp, Lightbulb, Zap, Clock,
+  TrendingUp, Lightbulb, Zap, Clock,
   Activity, Battery, DollarSign, Wind, LayoutGrid,
   History, Calculator, ThermometerSun
 } from 'lucide-react';
@@ -438,13 +438,13 @@ export function RightPanel({ pagina }: RightPanelProps) {
           <>
             <div className={`p-4 rounded-2xl ${cardBg} border ${borderColor}`}>
               <h3 className={`text-xs font-medium ${textMuted} uppercase tracking-wider mb-3`}>Versión</h3>
-              <p className={`text-3xl font-bold ${textColor}`}>v1.0.0</p>
+              <p className={`text-3xl font-bold ${textColor}`}>v2.0.0</p>
               <p className={`text-xs ${textMuted} mt-1`}>ThunderShock</p>
             </div>
             <div className={`p-4 rounded-2xl ${cardBg} border ${borderColor}`}>
               <h3 className={`text-xs font-medium ${textMuted} uppercase tracking-wider mb-3`}>Tecnologías</h3>
               <div className="flex flex-wrap gap-2">
-                {['React', 'TypeScript', 'Tailwind', 'Node.js', 'MySQL', 'Express'].map(tech => (
+                {['React', 'TypeScript', 'Tailwind', 'Node.js', 'PostgreSQL', 'Prisma'].map(tech => (
                   <span key={tech} className="px-2 py-1 rounded-lg bg-blue-500/15 text-blue-300 text-xs border border-blue-500/20">
                     {tech}
                   </span>

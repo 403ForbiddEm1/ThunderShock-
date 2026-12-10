@@ -7,6 +7,7 @@ import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, ReferenceLine
 } from 'recharts';
+import { LoadingScreen } from '@/components/layout';
 import { getEsquema, getDashboard } from '@/services/api';
 
 interface HabitacionConsumo {
@@ -191,11 +192,7 @@ export function EsquemaPage({ onNavegar }: EsquemaPageProps) {
     habitacionMap.get(id) ?? habitacionVacia(id, nombreFallback);
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-screen">
-        <div className="text-white text-lg">Cargando mapa de consumo...</div>
-      </div>
-    );
+    return <LoadingScreen mode="inline" message="Cargando mapa térmico de consumo..." />;
   }
 
   if (error) {

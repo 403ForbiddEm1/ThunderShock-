@@ -58,19 +58,34 @@ export function LoginPage() {
   const cambiarModo = (nuevoModo: 'login' | 'registro') => {
     setError('');
     setExito('');
+    setPassword('');
+    setRegPassword('');
+    setRegClaveAdmin('');
     setModo(nuevoModo);
   };
 
   // ─── SUBMIT LOGIN ────────────────────────────────────────────
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (cargando) return;
+
+    const cleanUser = usuario.trim();
+    if (!cleanUser || !password) {
+      setError('Ingrese su usuario y contraseña.');
+      return;
+    }
+
     setError('');
     setCargando(true);
     try {
-      const exito = await login(usuario, password, rol);
-      if (!exito) setError('Usuario o contraseña incorrectos');
+      const ok = await login(cleanUser, password, rol);
+      if (!ok) {
+        setError('Usuario, rol o contraseña incorrectos');
+      } else {
+        setPassword('');
+      }
     } catch {
-      setError('Error al iniciar sesión. Intente nuevamente.');
+      setError('Error al iniciar sesión. Verifique su conexión.');
     } finally {
       setCargando(false);
     }
@@ -79,21 +94,46 @@ export function LoginPage() {
   // ─── SUBMIT REGISTRO ─────────────────────────────────────────
   const handleRegistro = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (cargando) return;
+
+    const cleanNombre = regNombre.trim();
+    const cleanCorreo = regCorreo.trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (cleanNombre.length < 2) {
+      setError('El nombre debe tener al menos 2 caracteres.');
+      return;
+    }
+    if (!emailRegex.test(cleanCorreo)) {
+      setError('Ingrese un correo electrónico válido.');
+      return;
+    }
+    if (regPassword.length < 8) {
+      setError('La contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
+    if (regRol === 'usuario' && !regIdVivienda) {
+      setError('Seleccione una vivienda para continuar.');
+      return;
+    }
+
     setError('');
     setCargando(true);
     try {
       await registerAPI({
-        nombre: regNombre,
-        correo: regCorreo,
+        nombre: cleanNombre,
+        correo: cleanCorreo,
         contraseña: regPassword,
-        rol: regRol,
+        rol: regRol as 'admin' | 'usuario',
         clave_secreta: regRol === 'admin' ? regClaveAdmin : undefined,
         id_vivienda: regRol === 'usuario' ? Number(regIdVivienda) : undefined,
       });
-      setExito('Usuario registrado. Ahora puedes iniciar sesión.');
-      setTimeout(() => cambiarModo('login'), 2000);
-    } catch (err: any) {
-      setError(err.message || 'Error al registrar usuario.');
+      setRegPassword('');
+      setRegClaveAdmin('');
+      setExito('Usuario registrado de forma segura. Ahora puedes iniciar sesión.');
+      setTimeout(() => cambiarModo('login'), 1800);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Error al registrar usuario.');
     } finally {
       setCargando(false);
     }
@@ -175,6 +215,8 @@ export function LoginPage() {
                     <Input
                       id="usuario"
                       type="text"
+                      autoComplete="username"
+                      maxLength={100}
                       value={usuario}
                       onChange={(e) => setUsuario(e.target.value)}
                       placeholder="Ingrese su usuario"
@@ -192,6 +234,8 @@ export function LoginPage() {
                     <Input
                       id="password"
                       type={mostrarPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      maxLength={128}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Ingrese su contraseña"

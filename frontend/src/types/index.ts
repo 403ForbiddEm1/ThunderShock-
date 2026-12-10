@@ -52,13 +52,13 @@ export interface ConsumoDiario {
 }
 
 export interface Usuario {
-  id_usuario: number;
+  id: number;
+  id_usuario?: number;
   nombre: string;
   correo: string;
-  contraseña: string;
   rol: 'admin' | 'usuario';
-  fecha_creacion: string;
-  activo: boolean;
+  fecha_creacion?: string;
+  activo?: boolean;
 }
 
 export interface Vivienda {
